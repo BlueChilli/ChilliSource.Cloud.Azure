@@ -1,13 +1,13 @@
-﻿using Microsoft.WindowsAzure.Storage.Blob;
-using Moq;
+﻿using Moq;
 using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 using System.Linq;
-using Microsoft.WindowsAzure.Storage;
 using System.Net;
+using Microsoft.Azure.Storage.Blob;
+using Microsoft.Azure.Storage;
 
 namespace ChilliSource.Cloud.Azure.Tests
 {
