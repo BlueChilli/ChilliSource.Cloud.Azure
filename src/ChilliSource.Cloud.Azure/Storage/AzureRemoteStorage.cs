@@ -1,59 +1,59 @@
-﻿using ChilliSource.Cloud.Core;
+﻿using Azure;
+using Azure.Storage;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+using Azure.Storage.Sas;
+using ChilliSource.Cloud.Core;
 using ChilliSource.Core.Extensions;
-using Microsoft.Azure.Storage;
-using Microsoft.Azure.Storage.Auth;
-using Microsoft.Azure.Storage.Blob;
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace ChilliSource.Cloud.Azure
 {
     /// <summary>
-    /// IRemoteStorage implementation for Azure File Storage.
+    /// IRemoteStorage implementation for Azure Blob Storage.
     /// </summary>
     public class AzureRemoteStorage : IRemoteStorage
     {
-        private AzureStorageConfiguration _azureConfig;
-        private CloudBlobContainer _storageContainer;
+        private readonly BlobContainerClient _storageContainer;
 
+        /// <summary>
+        /// Creates a storage client for the container in <paramref name="azureConfig"/>, authenticating with the account's
+        /// shared key against https://{AccountName}.blob.core.windows.net. An empty container name means the root container ($root).
+        /// The container is not created: it has to exist already.
+        /// </summary>
         public AzureRemoteStorage(AzureStorageConfiguration azureConfig)
         {
             if (azureConfig == null)
                 throw new ArgumentNullException("azureConfig is required.");
 
-            _azureConfig = azureConfig;
+            var credential = new StorageSharedKeyCredential(azureConfig.AccountName, azureConfig.AccountKey);
+            var serviceClient = new BlobServiceClient(GetServiceUri(azureConfig.AccountName), credential);
 
-            var storageAccount = new CloudStorageAccount(new StorageCredentials(_azureConfig.AccountName, _azureConfig.AccountKey), useHttps: true);
-            var blobClient = storageAccount.CreateCloudBlobClient();
-
-            _storageContainer = String.IsNullOrWhiteSpace(_azureConfig.Container) ?
-                                    blobClient.GetRootContainerReference() :
-                                    blobClient.GetContainerReference(_azureConfig.Container);
+            _storageContainer = serviceClient.GetBlobContainerClient(GetContainerName(azureConfig.Container));
         }
-        internal AzureRemoteStorage(CloudBlobContainer container)
+
+        internal AzureRemoteStorage(BlobContainerClient container)
         {
             _storageContainer = container;
         }
 
-#if NET_4X
-        public async Task SaveAsync(Stream stream, string fileName, string contentType)
+        internal static Uri GetServiceUri(string accountName)
         {
-            var fileRef = _storageContainer.GetBlockBlobReference(fileName);
-            if (!String.IsNullOrEmpty(contentType))
-            {
-                fileRef.Properties.ContentType = contentType;
-            }
-
-            await fileRef.UploadFromStreamAsync(stream, CancellationToken.None)
-                  .IgnoreContext();
+            return new Uri($"https://{accountName}.blob.core.windows.net");
         }
-#else
+
+        internal static string GetContainerName(string container)
+        {
+            return String.IsNullOrWhiteSpace(container) ? BlobContainerClient.RootBlobContainerName : container;
+        }
+
+        /// <summary>
+        /// Uploads <paramref name="stream"/> with the given content type. See <see cref="SaveAsync(Stream, FileStorageMetadataInfo, CancellationToken)"/>.
+        /// </summary>
         public async Task SaveAsync(Stream stream, string fileName, string contentType, CancellationToken cancellationToken)
         {
             await SaveAsync(stream, new FileStorageMetadataInfo()
@@ -63,84 +63,83 @@ namespace ChilliSource.Cloud.Azure
             }, cancellationToken);
         }
 
+        /// <summary>
+        /// Uploads <paramref name="stream"/> from its current position as a block blob, replacing any existing blob of that name.
+        /// </summary>
         public async Task SaveAsync(Stream stream, FileStorageMetadataInfo metadata, CancellationToken cancellationToken)
         {
-            var fileRef = _storageContainer.GetBlockBlobReference(metadata.FileName);
-            if (!String.IsNullOrEmpty(metadata.CacheControl))
+            var blob = _storageContainer.GetBlobClient(metadata.FileName);
+            var options = new BlobUploadOptions()
             {
-                fileRef.Properties.CacheControl = metadata.CacheControl;
-            }
+                HttpHeaders = CreateHttpHeaders(metadata)
+            };
 
-            if (!String.IsNullOrEmpty(metadata.ContentDisposition))
-            {
-                fileRef.Properties.ContentDisposition = metadata.ContentDisposition;
-            }
-
-            if (!String.IsNullOrEmpty(metadata.ContentEncoding))
-            {
-                fileRef.Properties.ContentEncoding = metadata.ContentEncoding;
-            }
-
-            if (!String.IsNullOrEmpty(metadata.ContentType))
-            {
-                fileRef.Properties.ContentType = metadata.ContentType;
-            }
-
-            await fileRef.UploadFromStreamAsync(stream, cancellationToken)
+            await blob.UploadAsync(stream, options, cancellationToken)
                   .IgnoreContext();
         }
-#endif
 
-#if NET_4X
-        public async Task DeleteAsync(string fileToDelete)
+        internal static BlobHttpHeaders CreateHttpHeaders(FileStorageMetadataInfo metadata)
         {
-            CancellationToken cancellationToken = CancellationToken.None;
-#else
+            return new BlobHttpHeaders()
+            {
+                CacheControl = NullIfEmpty(metadata.CacheControl),
+                ContentDisposition = NullIfEmpty(metadata.ContentDisposition),
+                ContentEncoding = NullIfEmpty(metadata.ContentEncoding),
+                ContentType = NullIfEmpty(metadata.ContentType)
+            };
+        }
+
+        private static string NullIfEmpty(string value)
+        {
+            return String.IsNullOrEmpty(value) ? null : value;
+        }
+
+        /// <summary>
+        /// Deletes the blob. A blob that doesn't exist is ignored; a container that doesn't exist throws.
+        /// </summary>
         public async Task DeleteAsync(string fileToDelete, CancellationToken cancellationToken)
         {
-#endif
-            var fileRef = _storageContainer.GetBlobReference(fileToDelete);
-            await fileRef.DeleteIfExistsAsync(cancellationToken)
-                  .IgnoreContext();
-        }
-
-#if NET_4X
-        public async Task<FileStorageResponse> GetContentAsync(string fileName)
-        {
-            CancellationToken cancellationToken = CancellationToken.None;
-            var fileRef = _storageContainer.GetBlobReference(fileName);
-            Stream blobStream = null;
+            var blob = _storageContainer.GetBlobClient(fileToDelete);
 
             try
             {
-                blobStream = await fileRef.OpenReadAsync(cancellationToken)
-                                   .IgnoreContext();
-
-                var contentLength = fileRef.Properties.Length;
-                var contentType = fileRef.Properties.ContentType;
-
-                var readonlyStream = ReadOnlyStreamWrapper.Create(blobStream, (s) => s?.Dispose(), contentLength);
-
-                return FileStorageResponse.Create(fileRef.Name, contentLength, contentType, readonlyStream);
+                await blob.DeleteAsync(DeleteSnapshotsOption.None, conditions: null, cancellationToken)
+                      .IgnoreContext();
             }
-            catch
+            catch (RequestFailedException ex) when (IsBlobNotFound(ex))
             {
-                blobStream?.Dispose();
-                throw;
+                // Same as the legacy SDK's DeleteIfExists: only a missing blob counts as "already deleted".
             }
         }
-#else
+
+        internal static bool IsBlobNotFound(RequestFailedException ex)
+        {
+            return ex.Status == (int)HttpStatusCode.NotFound
+                && (String.IsNullOrEmpty(ex.ErrorCode) || ex.ErrorCode == BlobErrorCode.BlobNotFound.ToString());
+        }
+
+        /// <summary>
+        /// Opens the blob for reading. Throws <see cref="RequestFailedException"/> with status 404 when it doesn't exist.
+        /// </summary>
         public async Task<FileStorageResponse> GetContentAsync(string fileName, CancellationToken cancellationToken)
         {
-            var fileRef = _storageContainer.GetBlobReference(fileName);
+            var blob = _storageContainer.GetBlobClient(fileName);
+            BlobProperties properties = await blob.GetPropertiesAsync(conditions: null, cancellationToken)
+                                              .IgnoreContext();
             Stream blobStream = null;
 
             try
             {
-                blobStream = await fileRef.OpenReadAsync(cancellationToken)
+                // Pin the reads to the version whose properties were just fetched, as the legacy read stream did.
+                var readOptions = new BlobOpenReadOptions(allowModifications: true)
+                {
+                    Conditions = new BlobRequestConditions() { IfMatch = properties.ETag }
+                };
+
+                blobStream = await blob.OpenReadAsync(readOptions, cancellationToken)
                                    .IgnoreContext();
 
-                var metadata = MapMetadata(fileRef);
+                var metadata = MapMetadata(blob.Name, properties);
                 var readonlyStream = ReadOnlyStreamWrapper.Create(blobStream, (s) => s?.Dispose(), metadata.ContentLength);
 
                 return FileStorageResponse.Create(metadata, readonlyStream);
@@ -151,76 +150,81 @@ namespace ChilliSource.Cloud.Azure
                 throw;
             }
         }
-#endif
 
-        private async Task<CloudBlob> GetMetadataInternalAsync(string fileName, CancellationToken cancellationToken)
+        private static async Task<BlobProperties> GetPropertiesOrNullAsync(BlobClient blob, CancellationToken cancellationToken)
         {
             try
             {
-                var fileRef = _storageContainer.GetBlobReference(fileName);
-
-                await fileRef.FetchAttributesAsync(cancellationToken)
-                      .IgnoreContext();
-
-                return fileRef;
+                return await blob.GetPropertiesAsync(conditions: null, cancellationToken)
+                             .IgnoreContext();
             }
-            catch (StorageException ex)
+            catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.NotFound)
             {
-                if (ex.RequestInformation.HttpStatusCode == (int)HttpStatusCode.NotFound)
-                {
-                    return null;
-                }
-                throw;
+                return null;
             }
         }
 
-#if NET_4X
-        public async Task<bool> ExistsAsync(string fileName)
-        {
-            CancellationToken cancellationToken = CancellationToken.None;
-#else
+        /// <summary>
+        /// Returns false when the blob, or its container, doesn't exist.
+        /// </summary>
         public async Task<bool> ExistsAsync(string fileName, CancellationToken cancellationToken)
         {
-#endif
-            return (await GetMetadataInternalAsync(fileName, cancellationToken).IgnoreContext()) != null;
+            var blob = _storageContainer.GetBlobClient(fileName);
+            return (await GetPropertiesOrNullAsync(blob, cancellationToken).IgnoreContext()) != null;
         }
 
-#if NET_4X
-        [Obsolete]
-        public string GetPartialFilePath(string fileName)
+        internal static IFileStorageMetadataResponse MapMetadata(string fileName, BlobProperties properties)
         {
-            return String.IsNullOrEmpty(_azureConfig.Container) ? fileName : $"{_azureConfig.Container}/{fileName}";
-        }
-#else
-        private IFileStorageMetadataResponse MapMetadata(CloudBlob blob)
-        {
-            var properties = blob.Properties;
-            var lastMotified = properties.LastModified?.ToUniversalTime().UtcDateTime;
-
-            var metadata = new FileStorageMetadataResponse()
+            return new FileStorageMetadataResponse()
             {
-                FileName = blob.Name,
+                FileName = fileName,
                 CacheControl = properties.CacheControl,
                 ContentDisposition = properties.ContentDisposition,
                 ContentEncoding = properties.ContentEncoding,
-                ContentLength = properties.Length,
+                ContentLength = properties.ContentLength,
                 ContentType = properties.ContentType,
-                LastModifiedUtc = lastMotified ?? new DateTime(0, DateTimeKind.Utc)
+                LastModifiedUtc = properties.LastModified.UtcDateTime
             };
-
-            return metadata;
         }
 
+        /// <summary>
+        /// Reads the blob's properties. Throws <see cref="RequestFailedException"/> with status 404 when it doesn't exist.
+        /// </summary>
         public async Task<IFileStorageMetadataResponse> GetMetadataAsync(string fileName, CancellationToken cancellationToken)
         {
-            var azureMetadata = await GetMetadataInternalAsync(fileName, cancellationToken);
-            return MapMetadata(azureMetadata);
+            var blob = _storageContainer.GetBlobClient(fileName);
+            BlobProperties properties = await blob.GetPropertiesAsync(conditions: null, cancellationToken)
+                                              .IgnoreContext();
+
+            return MapMetadata(blob.Name, properties);
         }
 
+        /// <summary>
+        /// Returns a read-only SAS URL for the blob, signed with the account key and valid for <paramref name="expiresIn"/>.
+        /// No request is made, so the blob doesn't have to exist.
+        /// </summary>
         public string GetPreSignedUrl(string fileName, TimeSpan expiresIn)
         {
-            throw new NotImplementedException();
+            var blob = _storageContainer.GetBlobClient(fileName);
+            var sasBuilder = CreateReadSasBuilder(blob.BlobContainerName, blob.Name, blob.Uri, DateTimeOffset.UtcNow.Add(expiresIn));
+
+            return blob.GenerateSasUri(sasBuilder).AbsoluteUri;
         }
-#endif
+
+        internal static BlobSasBuilder CreateReadSasBuilder(string containerName, string blobName, Uri blobUri, DateTimeOffset expiresOn)
+        {
+            var sasBuilder = new BlobSasBuilder()
+            {
+                BlobContainerName = containerName,
+                BlobName = blobName,
+                Resource = "b",
+                ExpiresOn = expiresOn,
+                // HTTPS only, unless the endpoint itself is plain HTTP (the Azurite emulator).
+                Protocol = blobUri.Scheme == Uri.UriSchemeHttps ? SasProtocol.Https : SasProtocol.HttpsAndHttp
+            };
+            sasBuilder.SetPermissions(BlobSasPermissions.Read);
+
+            return sasBuilder;
+        }
     }
 }
